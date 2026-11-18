@@ -1,4 +1,9 @@
-import { type StartupParameterRecorder, startStartupParameterRecorder } from '@repo/test-utils';
+import {
+  type StartupOptionsRefuser,
+  type StartupParameterRecorder,
+  startStartupOptionsRefuser,
+  startStartupParameterRecorder,
+} from '@repo/test-utils';
 import pg from 'pg';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import postgresControlDriverDescriptor from '../src/exports/control';
@@ -81,5 +86,54 @@ describe('the startup options of a connection', () => {
       vi.unstubAllEnvs();
       await pool.end().catch(() => undefined);
     }
+  });
+});
+
+describe('a connection whose startup options the server refuses', () => {
+  let refuser: StartupOptionsRefuser;
+
+  beforeEach(async () => {
+    refuser = await startStartupOptionsRefuser();
+  });
+
+  afterEach(async () => {
+    await refuser.close();
+  });
+
+  it('is opened again without them by the control driver', async () => {
+    await postgresControlDriverDescriptor
+      .create(refuser.url, { sessionSettings: SESSION_SETTINGS })
+      .catch(() => undefined);
+
+    expect((await refuser.next())['options']).toBe('-c DateStyle=ISO -c lc_monetary=C');
+    expect((await refuser.next())['options']).toBeUndefined();
+  });
+
+  it('is opened again without them by a runtime driver on a url binding', async () => {
+    const driver = createBoundDriverFromBinding({ kind: 'url', url: refuser.url }, undefined, {
+      sessionSettings: SESSION_SETTINGS,
+    });
+    await queryRows(driver, 'select 1').catch(() => undefined);
+    await driver.close().catch(() => undefined);
+
+    expect((await refuser.next())['options']).toBe('-c DateStyle=ISO -c lc_monetary=C');
+    expect((await refuser.next())['options']).toBeUndefined();
+  });
+
+  it("fails the control connection with the server's refusal and hint when the URL's own options are refused", async () => {
+    const error = await postgresControlDriverDescriptor
+      .create(`${refuser.url}?options=-c%20search_path%3Dreports`, {
+        sessionSettings: SESSION_SETTINGS,
+      })
+      .then(
+        () => undefined,
+        (failure: unknown) => failure,
+      );
+
+    expect(error).toMatchObject({
+      code: 'DRIVER.CONNECTION_FAILED',
+      why: `${refuser.message} Hint: ${refuser.hint}`,
+      meta: { sqlState: refuser.sqlState },
+    });
   });
 });

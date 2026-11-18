@@ -40,7 +40,7 @@ import {
   watchClientLoss,
 } from './pg-client-state';
 import { serverTextTypes } from './server-text-types';
-import { createPgPool, SessionSettingsGuard } from './session-settings';
+import { connectPgPool, createPgPool, SessionSettingsGuard } from './session-settings';
 
 export type QueryResult<T extends QueryResultRow = QueryResultRow> = PgQueryResult<T>;
 
@@ -842,7 +842,7 @@ class PostgresPoolDriverImpl
     // process.
     let pooled: PoolClient;
     try {
-      pooled = await this.pool.connect();
+      pooled = await connectPgPool(this.pool);
     } catch (error) {
       throw normalizePgConnectFailure(error);
     }

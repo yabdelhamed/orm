@@ -1,5 +1,12 @@
 import type { SessionSettings } from '@internal/framework-components/components';
-import { Client, type ClientBase, type ClientConfig, Pool, type PoolConfig } from 'pg';
+import {
+  Client,
+  type ClientBase,
+  type ClientConfig,
+  Pool,
+  type PoolClient,
+  type PoolConfig,
+} from 'pg';
 import { parse } from 'pg-connection-string';
 
 /** The settings pg's `ConnectionParameters` reads from a parsed connection string, except `binary`, which a pg client also applies to every query when it is in the client's own settings. Any other query parameter is not a connection setting, and pg ignores it in a connection string. */
@@ -51,23 +58,66 @@ export function pgConnectionConfig(
   return merged;
 }
 
+/** SQLSTATEs a server answers a startup message with for a reason other than its options: a refused sign-in, a missing database, a busy or starting server. */
+const NOT_ABOUT_STARTUP_OPTIONS = /^(28...|53...|3D000|57P03)$/;
+
+/**
+ * Whether a failed connect may be the server refusing the session's startup options, as PgBouncer and other poolers refuse options they cannot apply: the server answered the startup message with an error other than a refused sign-in, a missing database or a busy server.
+ */
+export function refusedStartupOptions(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const code: unknown = Reflect.get(error, 'code');
+  return (
+    typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) && !NOT_ABOUT_STARTUP_OPTIONS.test(code)
+  );
+}
+
 /** The pools and clients made by `createPgPool` and `createPgClient`, with the settings their sessions start with. */
 const startupSettingsOf = new WeakMap<object, SessionSettings>();
 
-/** A pg client class whose every client starts its session with `sessionSettings`. It reads its connection string, and `PGOPTIONS`, when each client is made, as pg does. */
-function clientClassStartingWith(sessionSettings: SessionSettings): typeof Client {
+/** The clients a pool made by `createPgPool` opened without startup options, after the server refused them. */
+const openedWithoutStartupOptions = new WeakSet<object>();
+
+/** Whether a pool made by `createPgPool` still starts its sessions with the settings as startup options. */
+const sendsStartupOptions = new WeakMap<Pool, { value: boolean }>();
+
+/** A pg client class whose every client starts its session with `sessionSettings` while `startupOptions` says so. It reads its connection string, and `PGOPTIONS`, when each client is made, as pg does. */
+function clientClassStartingWith(
+  sessionSettings: SessionSettings,
+  startupOptions: { readonly value: boolean } = { value: true },
+): typeof Client {
   return class SessionSettingsClient extends Client {
     constructor(config?: ClientConfig) {
-      super(pgConnectionConfig({ ...config }, sessionSettings));
+      super(pgConnectionConfig({ ...config }, startupOptions.value ? sessionSettings : {}));
+      if (!startupOptions.value) openedWithoutStartupOptions.add(this);
     }
   };
 }
 
-/** A pg pool whose connections start their sessions with `sessionSettings`. */
+/** A pg pool whose connections start their sessions with `sessionSettings`, until {@link connectPgPool} finds that the server refuses them as startup options. */
 export function createPgPool(config: PoolConfig, sessionSettings: SessionSettings): Pool {
-  const pool = new Pool({ ...config, Client: clientClassStartingWith(sessionSettings) });
+  const startupOptions = { value: true };
+  const pool = new Pool({
+    ...config,
+    Client: clientClassStartingWith(sessionSettings, startupOptions),
+  });
   startupSettingsOf.set(pool, sessionSettings);
+  sendsStartupOptions.set(pool, startupOptions);
   return pool;
+}
+
+/**
+ * Takes a client from `pool`. When the server refuses the startup options of a pool made by `createPgPool`, the pool opens its connections without them from then on, and this takes a client once more; a {@link SessionSettingsGuard} then sets the settings with a statement.
+ */
+export async function connectPgPool(pool: Pool): Promise<PoolClient> {
+  try {
+    return await pool.connect();
+  } catch (error) {
+    const startupOptions = sendsStartupOptions.get(pool);
+    if (startupOptions === undefined || !refusedStartupOptions(error)) throw error;
+    startupOptions.value = false;
+    return pool.connect();
+  }
 }
 
 /** A pg client whose session starts with `sessionSettings`. */
@@ -87,20 +137,21 @@ function startsWith(poolOrClient: object, sessionSettings: SessionSettings): boo
 }
 
 /**
- * Ensures the session settings a target declares on each pg client a driver uses from `poolOrClient`. A pool or client made by `createPgPool` or `createPgClient` with the settings needs nothing, because each session starts with them and `RESET ALL` keeps a startup setting. On any other, each client is set once, and again after it was handed out for exclusive use, whose holder may have changed or reset its session.
+ * Ensures the session settings a target declares on each pg client a driver uses from `poolOrClient`. A pool or client made by `createPgPool` or `createPgClient` with the settings needs nothing, because each session starts with them and `RESET ALL` keeps a startup setting, except on a connection the pool opened without them after the server refused them. On any other, each client is set once, and again after it was handed out for exclusive use, whose holder may have changed or reset its session.
  */
 export class SessionSettingsGuard {
   readonly #entries: readonly (readonly [string, string])[];
+  readonly #startsWithSettings: boolean;
   readonly #ensured = new WeakSet<ClientBase>();
 
   constructor(sessionSettings: SessionSettings, poolOrClient: object) {
-    this.#entries = startsWith(poolOrClient, sessionSettings)
-      ? []
-      : Object.entries(sessionSettings);
+    this.#entries = Object.entries(sessionSettings);
+    this.#startsWithSettings = startsWith(poolOrClient, sessionSettings);
   }
 
   needs(client: ClientBase): boolean {
-    return this.#entries.length > 0 && !this.#ensured.has(client);
+    if (this.#entries.length === 0 || this.#ensured.has(client)) return false;
+    return !this.#startsWithSettings || openedWithoutStartupOptions.has(client);
   }
 
   /** Sets the settings on a client that {@link SessionSettingsGuard.needs} them. */

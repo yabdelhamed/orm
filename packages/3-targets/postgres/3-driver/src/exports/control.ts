@@ -1,4 +1,5 @@
 import { errorRuntime } from '@internal/errors/execution';
+import type { SessionSettings } from '@internal/framework-components/components';
 import type {
   ControlDriverConnectOptions,
   ControlDriverDescriptor,
@@ -9,12 +10,12 @@ import { blindCast } from '@internal/utils/casts';
 import { ifDefined } from '@internal/utils/defined';
 import { redactDatabaseUrl } from '@internal/utils/redact-db-url';
 import { suppressIdleConnectionErrors } from '@internal/utils/suppress-idle-connection-errors';
-import type { Client } from 'pg';
+import { Client, type ClientConfig } from 'pg';
 import { postgresDriverDescriptorMeta } from '../core/descriptor-meta';
 import { normalizePgClientError, normalizePgConnectFailure } from '../normalize-error';
 import { watchClientLoss } from '../pg-client-state';
 import { controlTextTypes } from '../server-text-types';
-import { createPgClient } from '../session-settings';
+import { createPgClient, refusedStartupOptions, SessionSettingsGuard } from '../session-settings';
 
 export class PostgresControlDriver implements SqlControlDriverInstance<'postgres'> {
   readonly familyId = 'sql' as const;
@@ -57,6 +58,52 @@ export class PostgresControlDriver implements SqlControlDriverInstance<'postgres
   }
 }
 
+function watched(client: Client): Client {
+  return watchClientLoss(suppressIdleConnectionErrors(client));
+}
+
+async function connected(client: Client): Promise<Client> {
+  try {
+    await client.connect();
+    return client;
+  } catch (error) {
+    await client.end().catch(() => {});
+    throw error;
+  }
+}
+
+/** A connected client whose session has `sessionSettings`: as startup options, or, when the server refuses those, set right after connecting. */
+async function connectControlClient(
+  config: ClientConfig,
+  sessionSettings: SessionSettings,
+): Promise<Client> {
+  try {
+    return await connected(watched(createPgClient(config, sessionSettings)));
+  } catch (error) {
+    if (Object.keys(sessionSettings).length === 0 || !refusedStartupOptions(error)) throw error;
+  }
+  const client = await connected(watched(new Client(config)));
+  try {
+    await new SessionSettingsGuard(sessionSettings, client).ensure(client);
+  } catch (error) {
+    await client.end().catch(() => {});
+    throw error;
+  }
+  return client;
+}
+
+function connectFailureWhy(message: string, error: unknown): string {
+  const detail: unknown = error instanceof Error ? Reflect.get(error, 'detail') : undefined;
+  const hint: unknown = error instanceof Error ? Reflect.get(error, 'hint') : undefined;
+  return [
+    message,
+    typeof detail === 'string' ? `Detail: ${detail}` : undefined,
+    typeof hint === 'string' ? `Hint: ${hint}` : undefined,
+  ]
+    .filter((part) => part !== undefined)
+    .join(' ');
+}
+
 /**
  * Postgres driver descriptor for CLI config.
  */
@@ -67,28 +114,17 @@ const postgresDriverDescriptor: ControlDriverDescriptor<'sql', 'postgres', Postg
       url: string,
       options?: ControlDriverConnectOptions,
     ): Promise<PostgresControlDriver> {
-      const client = watchClientLoss(
-        suppressIdleConnectionErrors(
-          createPgClient(
-            {
-              connectionString: url,
-              ...ifDefined('connectionTimeoutMillis', options?.connectTimeoutMs),
-            },
-            options?.sessionSettings ?? {},
-          ),
-        ),
-      );
+      const config = {
+        connectionString: url,
+        ...ifDefined('connectionTimeoutMillis', options?.connectTimeoutMs),
+      };
       try {
-        await client.connect();
-        return new PostgresControlDriver(client);
+        return new PostgresControlDriver(
+          await connectControlClient(config, options?.sessionSettings ?? {}),
+        );
       } catch (error) {
         const normalized = normalizePgConnectFailure(error);
         const redacted = redactDatabaseUrl(url);
-        try {
-          await client.end();
-        } catch {
-          // ignore
-        }
 
         const codeFromSqlState = SqlQueryError.is(normalized) ? normalized.sqlState : undefined;
         const causeCode =
@@ -101,7 +137,7 @@ const postgresDriverDescriptor: ControlDriverDescriptor<'sql', 'postgres', Postg
         const sqlState = codeFromSqlState ?? causeCode;
 
         throw errorRuntime('DRIVER.CONNECTION_FAILED', 'Database connection failed', {
-          why: normalized.message,
+          why: connectFailureWhy(normalized.message, error),
           fix: 'Verify the database URL, ensure the database is reachable, and confirm credentials/permissions',
           meta: {
             ...ifDefined('sqlState', sqlState),

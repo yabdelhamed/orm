@@ -2,7 +2,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import pg from 'pg';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { pgConnectionConfig } from '../src/session-settings';
+import { pgConnectionConfig, refusedStartupOptions } from '../src/session-settings';
 
 const SETTINGS = { DateStyle: 'ISO' } as const;
 
@@ -193,5 +193,31 @@ describe('the connection settings of a connection Prisma opens', () => {
       max: new pg.Pool().options.max,
       idleTimeoutMillis: new pg.Pool().options.idleTimeoutMillis,
     });
+  });
+});
+
+function serverError(code: string): Error {
+  return Object.assign(new Error('refused'), { code });
+}
+
+describe('a connect failure that may be the server refusing the startup options', () => {
+  it.each(['08P01', '0A000', '42704', 'XX000'])(
+    'is one the server answered with SQLSTATE %s',
+    (code) => {
+      expect(refusedStartupOptions(serverError(code))).toBe(true);
+    },
+  );
+
+  it.each(['28P01', '28000', '3D000', '53300', '57P03'])(
+    'is not a refused sign-in, a missing database or a busy server (%s)',
+    (code) => {
+      expect(refusedStartupOptions(serverError(code))).toBe(false);
+    },
+  );
+
+  it('is not a socket error, or an error with no code', () => {
+    expect(refusedStartupOptions(serverError('ECONNREFUSED'))).toBe(false);
+    expect(refusedStartupOptions(new Error('Connection terminated unexpectedly'))).toBe(false);
+    expect(refusedStartupOptions('refused')).toBe(false);
   });
 });
