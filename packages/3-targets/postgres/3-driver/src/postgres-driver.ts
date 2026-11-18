@@ -24,6 +24,7 @@ import type {
   QueryConfig,
   QueryResultRow,
 } from 'pg';
+import { Pool } from 'pg';
 import Cursor from 'pg-cursor';
 import { callbackToPromise } from './callback-to-promise';
 import { type DriverRuntimeError, driverError } from './driver-error';
@@ -40,7 +41,7 @@ import {
   watchClientLoss,
 } from './pg-client-state';
 import { serverTextTypes } from './server-text-types';
-import { connectPgPool, createPgPool, SessionSettingsGuard } from './session-settings';
+import { SessionSettingsGuard } from './session-settings';
 
 export type QueryResult<T extends QueryResultRow = QueryResultRow> = PgQueryResult<T>;
 
@@ -806,7 +807,7 @@ class PostgresPoolDriverImpl
   ) {
     super(buildConnectionOptions(options));
     this.pool = options.connect.pool;
-    this.#sessionSettings = new SessionSettingsGuard(options.sessionSettings ?? {}, this.pool);
+    this.#sessionSettings = new SessionSettingsGuard(options.sessionSettings ?? {});
     this.#ownedByDriver = options.connect.ownedByDriver;
   }
 
@@ -842,7 +843,7 @@ class PostgresPoolDriverImpl
     // process.
     let pooled: PoolClient;
     try {
-      pooled = await connectPgPool(this.pool);
+      pooled = await this.pool.connect();
     } catch (error) {
       throw normalizePgConnectFailure(error);
     }
@@ -887,10 +888,7 @@ class PostgresDirectDriverImpl
     super(buildConnectionOptions(options));
     this.directClient = watchClientLoss(options.connect.client);
     this.#ownedByDriver = options.connect.ownedByDriver;
-    this.#sessionSettings = new SessionSettingsGuard(
-      options.sessionSettings ?? {},
-      this.directClient,
-    );
+    this.#sessionSettings = new SessionSettingsGuard(options.sessionSettings ?? {});
   }
 
   protected override inExplicitTransaction(): boolean {
@@ -1044,14 +1042,11 @@ export function createBoundDriverFromBinding(
   switch (binding.kind) {
     case 'url': {
       const pool = suppressIdleConnectionErrors(
-        createPgPool(
-          {
-            connectionString: binding.url,
-            connectionTimeoutMillis: 20_000,
-            idleTimeoutMillis: 30_000,
-          },
-          sessionSettings ?? {},
-        ),
+        new Pool({
+          connectionString: binding.url,
+          connectionTimeoutMillis: 20_000,
+          idleTimeoutMillis: 30_000,
+        }),
       );
       return new PostgresPoolDriverImpl({
         connect: { pool, ownedByDriver: true },

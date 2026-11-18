@@ -33,9 +33,20 @@ describe('@internal/driver-postgres control', () => {
     vi.doUnmock('pg');
   });
 
-  it('passes a connect timeout to the client only when asked for one, and the session settings as startup options', async () => {
+  it('passes the URL and a connect timeout to the client as given, and sets the session settings with one statement after connecting', async () => {
     const configs: unknown[] = [];
-    const mockClient = { connect: vi.fn(async () => {}), end: vi.fn(async () => {}), on: vi.fn() };
+    const events: string[] = [];
+    const mockClient = {
+      connect: vi.fn(async () => {
+        events.push('connect');
+      }),
+      query: vi.fn(async (text: string, values: unknown[]) => {
+        events.push(`${text} ${JSON.stringify(values)}`);
+        return { rows: [] };
+      }),
+      end: vi.fn(async () => {}),
+      on: vi.fn(),
+    };
     vi.doMock('pg', () => ({
       Client: vi.fn(function Client(config: unknown) {
         configs.push(config);
@@ -45,17 +56,56 @@ describe('@internal/driver-postgres control', () => {
     vi.resetModules();
     const { default: descriptor } = await import('../src/exports/control');
 
-    await descriptor.create('postgres://localhost/test', {
+    await descriptor.create('postgres://localhost/test?options=-c%20search_path%3Dapp', {
       connectTimeoutMs: 3000,
-      sessionSettings: { DateStyle: 'ISO' },
+      sessionSettings: { DateStyle: 'ISO', lc_monetary: 'C' },
     });
     await descriptor.create('postgres://localhost/test');
 
-    const connection = { host: 'localhost', database: 'test', user: '', password: '', port: '' };
     expect(configs).toEqual([
-      { ...connection, connectionTimeoutMillis: 3000, options: '-c DateStyle=ISO' },
-      connection,
+      {
+        connectionString: 'postgres://localhost/test?options=-c%20search_path%3Dapp',
+        connectionTimeoutMillis: 3000,
+      },
+      { connectionString: 'postgres://localhost/test' },
     ]);
+    expect(events).toEqual([
+      'connect',
+      'SELECT set_config($1, $2, false), set_config($3, $4, false) ["DateStyle","ISO","lc_monetary","C"]',
+      'connect',
+    ]);
+    vi.doUnmock('pg');
+  });
+
+  it('fails the connection with the error of the statement that sets the session settings, and ends the client', async () => {
+    const refused = Object.assign(new Error('parameter "lc_monetary" cannot be changed now'), {
+      code: '55P02',
+    });
+    const mockClient = {
+      connect: vi.fn(async () => {}),
+      query: vi.fn(async () => {
+        throw refused;
+      }),
+      end: vi.fn(async () => {}),
+      on: vi.fn(),
+    };
+    vi.doMock('pg', () => ({
+      Client: vi.fn(function Client() {
+        return mockClient;
+      }),
+    }));
+    vi.resetModules();
+    const { default: descriptor } = await import('../src/exports/control');
+
+    await expect(
+      descriptor.create('postgres://localhost/test', { sessionSettings: { lc_monetary: 'C' } }),
+    ).rejects.toMatchObject({
+      code: 'DRIVER.CONNECTION_FAILED',
+      why: refused.message,
+      meta: { sqlState: '55P02' },
+      cause: refused,
+    });
+    expect(mockClient.end).toHaveBeenCalledTimes(1);
     vi.doUnmock('pg');
   });
 

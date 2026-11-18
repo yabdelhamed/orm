@@ -10,7 +10,7 @@ import fixtureContractJson from './fixtures/generated/contract.json' with { type
 
 type QueryMock = ReturnType<typeof vi.fn>;
 interface RecordedClient {
-  readonly database: string | undefined;
+  readonly connectionString: string | undefined;
   readonly connectionTimeoutMillis: number | undefined;
   readonly connect: QueryMock;
   readonly query: QueryMock;
@@ -44,10 +44,10 @@ vi.mock('pg', () => {
     connect = vi.fn(() => recorded.connectImpl());
     query = vi.fn().mockResolvedValue({ rows: [], rowCount: 0 });
     end = vi.fn(() => recorded.endImpl());
-    readonly database: string | undefined;
+    readonly connectionString: string | undefined;
     readonly connectionTimeoutMillis: number | undefined;
-    constructor(config?: { database?: string; connectionTimeoutMillis?: number }) {
-      this.database = config?.database;
+    constructor(config?: { connectionString?: string; connectionTimeoutMillis?: number }) {
+      this.connectionString = config?.connectionString;
       this.connectionTimeoutMillis = config?.connectionTimeoutMillis;
       recorded.clients.push(this);
     }
@@ -79,6 +79,13 @@ function lastClient(): RecordedClient {
 function statementsOf(client: RecordedClient): string[] {
   return client.query.mock.calls.map(([request]) =>
     typeof request === 'string' ? request : JSON.stringify(request),
+  );
+}
+
+/** The statements other than the one the driver sets the session settings with, before a connection's first use and after each exclusive use. */
+function withoutSessionSettings(statements: readonly string[]): string[] {
+  return statements.filter(
+    (statement) => statement !== 'SELECT set_config($1, $2, false), set_config($3, $4, false)',
   );
 }
 
@@ -203,7 +210,10 @@ describe('postgresServerless connect()', () => {
     const first = await serverless.connect({ url });
     const second = await serverless.connect({ url: 'postgres://localhost:5432/other' });
 
-    expect(recorded.clients.map((client) => client.database)).toEqual(['db', 'other']);
+    expect(recorded.clients.map((client) => client.connectionString)).toEqual([
+      url,
+      'postgres://localhost:5432/other',
+    ]);
     expect(first).not.toBe(second);
     expect(first.runtime()).not.toBe(second.runtime());
 
@@ -382,7 +392,7 @@ describe('queries on a connection use its own pg.Client', () => {
     await used.orm.public.User.first();
 
     expect(usedClient.query).toHaveBeenCalled();
-    expect(idleClient.query).not.toHaveBeenCalled();
+    expect(withoutSessionSettings(statementsOf(idleClient))).toEqual([]);
 
     await used.close();
     await idle.close();
@@ -395,10 +405,10 @@ describe('queries on a connection use its own pg.Client', () => {
       await tx.orm.public.User.first();
     });
 
-    const statements = statementsOf(usedClient);
+    const statements = withoutSessionSettings(statementsOf(usedClient));
     expect(statements[0]).toMatch(/^BEGIN/);
     expect(statements.at(-1)).toMatch(/^COMMIT/);
-    expect(idleClient.query).not.toHaveBeenCalled();
+    expect(withoutSessionSettings(statementsOf(idleClient))).toEqual([]);
 
     await used.close();
     await idle.close();

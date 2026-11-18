@@ -197,4 +197,3 @@ export type {
   PostgresDriverCreateOptions,
   QueryResult,
 } from '../postgres-driver';
-export { createPgClient, createPgPool, openPgClient } from '../session-settings';

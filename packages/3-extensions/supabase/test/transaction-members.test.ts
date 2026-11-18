@@ -26,9 +26,11 @@ vi.mock('pg', () => {
       ) => {
         const text = typeof request === 'string' ? request : request.text;
         const params = typeof request === 'string' ? values : request.values;
-        recorded.statements.push(
-          params === undefined ? { connection, text } : { connection, text, values: params },
-        );
+        if (text !== 'SELECT set_config($1, $2, false), set_config($3, $4, false)') {
+          recorded.statements.push(
+            params === undefined ? { connection, text } : { connection, text, values: params },
+          );
+        }
         if (text === 'ROLLBACK' && recorded.rollbackFailure !== undefined)
           throw recorded.rollbackFailure;
         return { rows: [], rowCount: 0 };

@@ -7,7 +7,9 @@ const statements = vi.hoisted(() => [] as string[]);
 
 vi.mock('pg', () => {
   const query = vi.fn(async (request: string | { readonly text: string }) => {
-    statements.push(typeof request === 'string' ? request : request.text);
+    const text = typeof request === 'string' ? request : request.text;
+    if (text !== 'SELECT set_config($1, $2, false), set_config($3, $4, false)')
+      statements.push(text);
     return { rows: [], rowCount: 0 };
   });
   class Pool {

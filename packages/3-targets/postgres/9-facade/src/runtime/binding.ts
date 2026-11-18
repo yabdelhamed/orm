@@ -1,13 +1,11 @@
 import {
-  createPgPool,
   type PostgresBinding as DriverPostgresBinding,
   suppressIdleConnectionErrors,
 } from '@internal/driver-postgres/runtime';
-import postgresTarget from '@internal/target-postgres/runtime';
 import { blindCast } from '@internal/utils/casts';
 import { ifDefined } from '@internal/utils/defined';
 import { InternalError } from '@internal/utils/internal-error';
-import type { Client, Pool } from 'pg';
+import { type Client, Pool } from 'pg';
 import { postgresError } from '../errors';
 import { DEFAULT_CONNECT_TIMEOUT_MILLIS, type PostgresPoolOptions } from './postgres-options';
 
@@ -430,15 +428,12 @@ function toRuntimeBinding(
     kind: 'pgPool',
     ownedByDriver: true,
     pool: suppressIdleConnectionErrors(
-      createPgPool(
-        {
-          connectionString: binding.url,
-          connectionTimeoutMillis:
-            options.poolOptions?.connectionTimeoutMillis ?? DEFAULT_CONNECT_TIMEOUT_MILLIS,
-          idleTimeoutMillis: options.poolOptions?.idleTimeoutMillis ?? 30_000,
-        },
-        postgresTarget.sessionSettings ?? {},
-      ),
+      new Pool({
+        connectionString: binding.url,
+        connectionTimeoutMillis:
+          options.poolOptions?.connectionTimeoutMillis ?? DEFAULT_CONNECT_TIMEOUT_MILLIS,
+        idleTimeoutMillis: options.poolOptions?.idleTimeoutMillis ?? 30_000,
+      }),
     ),
   } as const;
 }

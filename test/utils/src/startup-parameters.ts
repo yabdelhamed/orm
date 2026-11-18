@@ -134,20 +134,17 @@ function forward(socket: Socket, startup: Buffer, to: ServerAddress, sockets: Se
 }
 
 /**
- * Starts a server that records each startup message and refuses one carrying `options`, or every one with `refuseEvery`. One it does not refuse it forwards, with everything after it, to `forwardTo`; without `forwardTo` it drops the connection.
+ * Starts a server that records each startup message and refuses one carrying `options`. One it does not refuse it forwards, with everything after it, to `forwardTo`; without `forwardTo` it drops the connection.
  */
 export async function startStartupOptionsRefuser(options?: {
   readonly forwardTo?: ServerAddress;
-  readonly refuseEvery?: boolean;
 }): Promise<StartupOptionsRefuser> {
   const sqlState = '08P01';
   const message = 'unsupported startup parameter: options';
   const hint = 'Remove options from the connection string';
   const forwardTo = options?.forwardTo;
-  const refuses = (parameters: StartupParameters) =>
-    options?.refuseEvery === true || parameters['options'] !== undefined;
   const server = await startStartupServer('refuser', (socket, parameters, startup, sockets) => {
-    if (refuses(parameters)) socket.end(errorResponse(sqlState, message, hint));
+    if (parameters['options'] !== undefined) socket.end(errorResponse(sqlState, message, hint));
     else if (forwardTo === undefined) socket.destroy();
     else forward(socket, startup, forwardTo, sockets);
   });

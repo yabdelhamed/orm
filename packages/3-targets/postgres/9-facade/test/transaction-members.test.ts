@@ -13,11 +13,9 @@ const recorded = vi.hoisted(() => ({
 vi.mock('pg', () => {
   function recordingQuery(connection: number) {
     return vi.fn(async (request: string | { readonly text: string }) => {
-      recorded.statements.push({
-        connection,
-        text: typeof request === 'string' ? request : request.text,
-      });
       const text = typeof request === 'string' ? request : request.text;
+      if (text !== 'SELECT set_config($1, $2, false), set_config($3, $4, false)')
+        recorded.statements.push({ connection, text });
       if (text.startsWith('BEGIN') && recorded.beginFailure) throw recorded.beginFailure;
       return { rows: [], rowCount: 0 };
     });
