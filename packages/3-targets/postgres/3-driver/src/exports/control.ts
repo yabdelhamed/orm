@@ -10,12 +10,12 @@ import { blindCast } from '@internal/utils/casts';
 import { ifDefined } from '@internal/utils/defined';
 import { redactDatabaseUrl } from '@internal/utils/redact-db-url';
 import { suppressIdleConnectionErrors } from '@internal/utils/suppress-idle-connection-errors';
-import { Client, type ClientConfig } from 'pg';
+import type { Client, ClientConfig } from 'pg';
 import { postgresDriverDescriptorMeta } from '../core/descriptor-meta';
 import { normalizePgClientError, normalizePgConnectFailure } from '../normalize-error';
 import { watchClientLoss } from '../pg-client-state';
 import { controlTextTypes } from '../server-text-types';
-import { createPgClient, refusedStartupOptions, SessionSettingsGuard } from '../session-settings';
+import { openPgClient, SessionSettingsGuard } from '../session-settings';
 
 export class PostgresControlDriver implements SqlControlDriverInstance<'postgres'> {
   readonly familyId = 'sql' as const;
@@ -73,23 +73,22 @@ async function connected(client: Client): Promise<Client> {
 }
 
 /** A connected client whose session has `sessionSettings`: as startup options, or, when the server refuses those, set right after connecting. */
-async function connectControlClient(
+function connectControlClient(
   config: ClientConfig,
   sessionSettings: SessionSettings,
 ): Promise<Client> {
-  try {
-    return await connected(watched(createPgClient(config, sessionSettings)));
-  } catch (error) {
-    if (Object.keys(sessionSettings).length === 0 || !refusedStartupOptions(error)) throw error;
-  }
-  const client = await connected(watched(new Client(config)));
-  try {
-    await new SessionSettingsGuard(sessionSettings, client).ensure(client);
-  } catch (error) {
-    await client.end().catch(() => {});
-    throw error;
-  }
-  return client;
+  return openPgClient(config, sessionSettings, async (unconnected) => {
+    const client = await connected(watched(unconnected));
+    const guard = new SessionSettingsGuard(sessionSettings, client);
+    if (!guard.needs(client)) return client;
+    try {
+      await guard.ensure(client);
+      return client;
+    } catch (error) {
+      await client.end().catch(() => {});
+      throw error;
+    }
+  });
 }
 
 function connectFailureWhy(message: string, error: unknown): string {

@@ -1,7 +1,7 @@
 import postgresAdapter from '@internal/adapter-postgres/runtime';
 import type { Contract } from '@internal/contract/types';
 import postgresDriver, {
-  createPgClient,
+  openPgClient,
   suppressIdleConnectionErrors,
 } from '@internal/driver-postgres/runtime';
 import type { SqlStorage } from '@internal/sql-contract/types';
@@ -203,39 +203,45 @@ export default function postgresServerless<
       const driverDescriptor = stack.driver;
 
       const adapter = stack.adapter.create(stack);
-      const driver = driverDescriptor.create({
-        cursor: toDriverCursorOptions(cursor),
-      });
+      const sessionSettings = stack.target.sessionSettings ?? {};
 
-      const pgClient = suppressIdleConnectionErrors(
-        createPgClient(
-          { connectionString: url, connectionTimeoutMillis: DEFAULT_CONNECT_TIMEOUT_MILLIS },
-          stack.target.sessionSettings ?? {},
-        ),
+      return openPgClient(
+        { connectionString: url, connectionTimeoutMillis: DEFAULT_CONNECT_TIMEOUT_MILLIS },
+        sessionSettings,
+        async (pgClient) => {
+          const driver = driverDescriptor.create(
+            { cursor: toDriverCursorOptions(cursor) },
+            sessionSettings,
+          );
+          await driver.connect({
+            kind: 'pgClient',
+            client: suppressIdleConnectionErrors(pgClient),
+            ownedByDriver: true,
+          });
+
+          // Everything that can fail for a reason other than the database is built before the
+          // database connection opens, so a failure here leaves nothing to close.
+          // A connection belongs to one request, so its close admits work that continues that request.
+          const runtime = new PostgresRuntimeImpl({
+            context,
+            adapter,
+            driver,
+            ...toRuntimeOptions(options),
+            closeRefusal: 'when-idle',
+          });
+          const connection = createConnection(runtime);
+
+          try {
+            const driverConnection = await driver.acquireConnection();
+            await driverConnection.release();
+          } catch (err) {
+            await driver.close().catch(() => undefined);
+            throw connectionFailedError(url, err);
+          }
+
+          return connection;
+        },
       );
-      await driver.connect({ kind: 'pgClient', client: pgClient, ownedByDriver: true });
-
-      // Everything that can fail for a reason other than the database is built before the
-      // database connection opens, so a failure here leaves nothing to close.
-      // A connection belongs to one request, so its close admits work that continues that request.
-      const runtime = new PostgresRuntimeImpl({
-        context,
-        adapter,
-        driver,
-        ...toRuntimeOptions(options),
-        closeRefusal: 'when-idle',
-      });
-      const connection = createConnection(runtime);
-
-      try {
-        const driverConnection = await driver.acquireConnection();
-        await driverConnection.release();
-      } catch (err) {
-        await driver.close().catch(() => undefined);
-        throw connectionFailedError(url, err);
-      }
-
-      return connection;
     },
   };
 }

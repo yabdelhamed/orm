@@ -197,7 +197,7 @@ describe('the connection settings of a connection Prisma opens', () => {
 });
 
 function serverError(code: string): Error {
-  return Object.assign(new Error('refused'), { code });
+  return Object.assign(new pg.DatabaseError('refused', 0, 'error'), { code });
 }
 
 describe('a connect failure that may be the server refusing the startup options', () => {
@@ -217,6 +217,12 @@ describe('a connect failure that may be the server refusing the startup options'
 
   it('is not a socket error, or an error with no code', () => {
     expect(refusedStartupOptions(serverError('ECONNREFUSED'))).toBe(false);
+    expect(refusedStartupOptions(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))).toBe(
+      false,
+    );
+    expect(refusedStartupOptions(Object.assign(new Error('refused'), { code: '08P01' }))).toBe(
+      false,
+    );
     expect(refusedStartupOptions(new Error('Connection terminated unexpectedly'))).toBe(false);
     expect(refusedStartupOptions('refused')).toBe(false);
   });

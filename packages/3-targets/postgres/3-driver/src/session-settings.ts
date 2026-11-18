@@ -3,6 +3,7 @@ import {
   Client,
   type ClientBase,
   type ClientConfig,
+  DatabaseError,
   Pool,
   type PoolClient,
   type PoolConfig,
@@ -68,8 +69,31 @@ export function refusedStartupOptions(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   const code: unknown = Reflect.get(error, 'code');
   return (
-    typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) && !NOT_ABOUT_STARTUP_OPTIONS.test(code)
+    typeof code === 'string' &&
+    /^[0-9A-Z]{5}$/.test(code) &&
+    !NOT_ABOUT_STARTUP_OPTIONS.test(code) &&
+    error instanceof DatabaseError
   );
+}
+
+/** Whether `error`, or an error in its chain of causes, such as the pg error a driver error wraps, may be the server refusing the startup options. */
+function refusedStartupOptionsWithin(error: unknown): boolean {
+  for (let current = error; current instanceof Error; current = current.cause) {
+    if (refusedStartupOptions(current)) return true;
+  }
+  return false;
+}
+
+function sqlStateOf(error: unknown): string | undefined {
+  return error instanceof DatabaseError ? error.code : undefined;
+}
+
+/** `error`, with `first` as the cause at the end of its chain of causes, so a failed retry also reports the failure that led to it. */
+function retriedAfter(error: unknown, first: unknown): unknown {
+  let last: unknown = error;
+  while (last instanceof Error && last.cause instanceof Error) last = last.cause;
+  if (last instanceof Error && last.cause === undefined) last.cause = first;
+  return error;
 }
 
 /** The pools and clients made by `createPgPool` and `createPgClient`, with the settings their sessions start with. */
@@ -107,16 +131,28 @@ export function createPgPool(config: PoolConfig, sessionSettings: SessionSetting
 }
 
 /**
- * Takes a client from `pool`. When the server refuses the startup options of a pool made by `createPgPool`, the pool opens its connections without them from then on, and this takes a client once more; a {@link SessionSettingsGuard} then sets the settings with a statement.
+ * Takes a client from `pool`. When the server refuses the startup options of a pool made by `createPgPool` with session settings, the pool opens its connections without them from then on, and this takes a client once more; a {@link SessionSettingsGuard} then sets the settings with a statement. When that connection is refused with the same SQLSTATE, the refusal was not about the options, so the pool goes back to sending them.
  */
 export async function connectPgPool(pool: Pool): Promise<PoolClient> {
   try {
     return await pool.connect();
   } catch (error) {
     const startupOptions = sendsStartupOptions.get(pool);
-    if (startupOptions === undefined || !refusedStartupOptions(error)) throw error;
+    const settings = startupSettingsOf.get(pool) ?? {};
+    if (
+      startupOptions === undefined ||
+      Object.keys(settings).length === 0 ||
+      !refusedStartupOptions(error)
+    ) {
+      throw error;
+    }
     startupOptions.value = false;
-    return pool.connect();
+    try {
+      return await pool.connect();
+    } catch (retryError) {
+      if (sqlStateOf(retryError) === sqlStateOf(error)) startupOptions.value = true;
+      throw retriedAfter(retryError, error);
+    }
   }
 }
 
@@ -126,6 +162,28 @@ export function createPgClient(config: ClientConfig, sessionSettings: SessionSet
   const client = new SessionSettingsClient(config);
   startupSettingsOf.set(client, sessionSettings);
   return client;
+}
+
+/**
+ * Runs `open` on a client made by `createPgClient` with `sessionSettings`. When the server refuses its startup options, it runs `open` once more on a pg client that sends none, whose settings `open` must then ensure, with a {@link SessionSettingsGuard} made for that client. `open` must end the client it was given when it fails.
+ */
+export async function openPgClient<T>(
+  config: ClientConfig,
+  sessionSettings: SessionSettings,
+  open: (client: Client) => Promise<T>,
+): Promise<T> {
+  try {
+    return await open(createPgClient(config, sessionSettings));
+  } catch (error) {
+    if (Object.keys(sessionSettings).length === 0 || !refusedStartupOptionsWithin(error)) {
+      throw error;
+    }
+    try {
+      return await open(new Client(config));
+    } catch (retryError) {
+      throw retriedAfter(retryError, error);
+    }
+  }
 }
 
 function startsWith(poolOrClient: object, sessionSettings: SessionSettings): boolean {

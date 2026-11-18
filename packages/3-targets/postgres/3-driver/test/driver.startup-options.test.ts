@@ -89,7 +89,21 @@ describe('the startup options of a connection', () => {
   });
 });
 
-describe('a connection whose startup options the server refuses', () => {
+const STARTUP = '-c DateStyle=ISO -c lc_monetary=C';
+const URL_OWN_OPTIONS = 'options=-c%20search_path%3Dreports';
+
+function optionsOf(refuser: StartupOptionsRefuser): (string | undefined)[] {
+  return refuser.all().map((parameters) => parameters['options']);
+}
+
+async function failureOf(promise: Promise<unknown>): Promise<unknown> {
+  return promise.then(
+    () => undefined,
+    (failure: unknown) => failure,
+  );
+}
+
+describe('a control connection whose startup options the server refuses', () => {
   let refuser: StartupOptionsRefuser;
 
   beforeEach(async () => {
@@ -100,40 +114,87 @@ describe('a connection whose startup options the server refuses', () => {
     await refuser.close();
   });
 
-  it('is opened again without them by the control driver', async () => {
-    await postgresControlDriverDescriptor
-      .create(refuser.url, { sessionSettings: SESSION_SETTINGS })
-      .catch(() => undefined);
+  it('is opened once more without them', async () => {
+    await failureOf(
+      postgresControlDriverDescriptor.create(refuser.url, { sessionSettings: SESSION_SETTINGS }),
+    );
 
-    expect((await refuser.next())['options']).toBe('-c DateStyle=ISO -c lc_monetary=C');
-    expect((await refuser.next())['options']).toBeUndefined();
+    expect(optionsOf(refuser)).toEqual([STARTUP, undefined]);
   });
 
-  it('is opened again without them by a runtime driver on a url binding', async () => {
-    const driver = createBoundDriverFromBinding({ kind: 'url', url: refuser.url }, undefined, {
-      sessionSettings: SESSION_SETTINGS,
-    });
-    await queryRows(driver, 'select 1').catch(() => undefined);
-    await driver.close().catch(() => undefined);
+  it('is not opened again when there are no session settings', async () => {
+    await failureOf(postgresControlDriverDescriptor.create(`${refuser.url}?${URL_OWN_OPTIONS}`));
 
-    expect((await refuser.next())['options']).toBe('-c DateStyle=ISO -c lc_monetary=C');
-    expect((await refuser.next())['options']).toBeUndefined();
+    expect(optionsOf(refuser)).toEqual(['-c search_path=reports']);
   });
 
-  it("fails the control connection with the server's refusal and hint when the URL's own options are refused", async () => {
-    const error = await postgresControlDriverDescriptor
-      .create(`${refuser.url}?options=-c%20search_path%3Dreports`, {
+  it("fails with the server's refusal and hint, caused by the first refusal, when the URL's own options are refused", async () => {
+    const error = await failureOf(
+      postgresControlDriverDescriptor.create(`${refuser.url}?${URL_OWN_OPTIONS}`, {
         sessionSettings: SESSION_SETTINGS,
-      })
-      .then(
-        () => undefined,
-        (failure: unknown) => failure,
-      );
+      }),
+    );
 
+    expect(optionsOf(refuser)).toEqual([
+      `-c search_path=reports ${STARTUP}`,
+      '-c search_path=reports',
+    ]);
     expect(error).toMatchObject({
       code: 'DRIVER.CONNECTION_FAILED',
       why: `${refuser.message} Hint: ${refuser.hint}`,
       meta: { sqlState: refuser.sqlState },
+      cause: {
+        code: refuser.sqlState,
+        cause: { code: refuser.sqlState, message: refuser.message },
+      },
     });
+  });
+});
+
+describe('a url binding whose startup options the server refuses', () => {
+  const refusers: StartupOptionsRefuser[] = [];
+
+  afterEach(async () => {
+    for (const refuser of refusers.splice(0)) await refuser.close();
+  });
+
+  async function refuserWith(options?: { readonly refuseEvery?: boolean }) {
+    const refuser = await startStartupOptionsRefuser(options);
+    refusers.push(refuser);
+    return refuser;
+  }
+
+  async function queryTwice(url: string, sessionSettings = SESSION_SETTINGS as object) {
+    const driver = createBoundDriverFromBinding({ kind: 'url', url }, undefined, {
+      sessionSettings: { ...sessionSettings },
+    });
+    const first = await failureOf(queryRows(driver, 'select 1'));
+    await failureOf(queryRows(driver, 'select 1'));
+    await driver.close().catch(() => undefined);
+    return first;
+  }
+
+  it('opens its connections without them from then on', async () => {
+    const refuser = await refuserWith();
+    await queryTwice(refuser.url);
+
+    expect(optionsOf(refuser)).toEqual([STARTUP, undefined, undefined]);
+  });
+
+  it('goes back to startup options when the connection without them is refused as well', async () => {
+    const refuser = await refuserWith({ refuseEvery: true });
+    const error = await queryTwice(refuser.url);
+
+    expect(optionsOf(refuser)).toEqual([STARTUP, undefined, STARTUP, undefined]);
+    expect(error).toMatchObject({
+      cause: { code: refuser.sqlState, cause: { code: refuser.sqlState } },
+    });
+  });
+
+  it('is not opened again when there are no session settings', async () => {
+    const refuser = await refuserWith();
+    await queryTwice(`${refuser.url}?${URL_OWN_OPTIONS}`, {});
+
+    expect(optionsOf(refuser)).toEqual(['-c search_path=reports', '-c search_path=reports']);
   });
 });
