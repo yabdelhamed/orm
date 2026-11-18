@@ -107,6 +107,8 @@ sessionSettings: { DateStyle: 'ISO', lc_monetary: 'C' }
 
 The stack hands the settings to the driver. `createExecutionStack` calls `RuntimeDriverDescriptor.create(options, sessionSettings)`, and `createControlStack` passes them in the control driver's connect options. The driver ensures every connection it hands to the runtime has them, whatever its binding. How it does so is the driver's choice. The PostgreSQL driver applies them with one statement on every connection it uses, whether it opened the connection or the user supplied it: before the connection's first use, and again after an exclusively held connection is released, because the holder may have changed or reset the session. While the holder has the connection, what it does to the session is its own responsibility.
 
+Amended 2026-11-18: this reverses the earlier choice to send the settings as startup options on connections the driver opens, so a `RESET ALL` on a held connection no longer keeps them.
+
 A codec never sets a session setting. If a connection does not have the setting, for example because a pooler dropped it, the codec refuses the value it cannot read and names the setting.
 
 ### How to pass driver create options when stack instantiation calls `create()` with no args

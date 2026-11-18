@@ -201,10 +201,9 @@ export default function postgresServerless<
       const driverDescriptor = stack.driver;
 
       const adapter = stack.adapter.create(stack);
-      const driver = driverDescriptor.create(
-        { cursor: toDriverCursorOptions(cursor) },
-        stack.target.sessionSettings,
-      );
+      const driver = driverDescriptor.create({
+        cursor: toDriverCursorOptions(cursor),
+      });
 
       const pgClient = suppressIdleConnectionErrors(
         new Client({

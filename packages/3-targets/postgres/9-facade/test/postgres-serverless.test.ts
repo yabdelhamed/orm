@@ -376,6 +376,32 @@ describe('postgresServerless connect() opens the database connection', () => {
   });
 });
 
+describe('the session settings of a serverless connection', () => {
+  it('are set once before the first query, and once more after a transaction releases the connection', async () => {
+    const db = await fixtureServerless().connect({ url });
+    const client = lastClient();
+
+    await db.orm.public.User.first();
+    await db.transaction(async (tx) => {
+      await tx.orm.public.User.first();
+    });
+    await db.orm.public.User.first();
+
+    const settings = 'SELECT set_config($1, $2, false), set_config($3, $4, false)';
+    const read = expect.stringMatching(/^\{"text":"SELECT /);
+    expect(statementsOf(client)).toEqual([
+      settings,
+      read,
+      expect.stringMatching(/^BEGIN/),
+      read,
+      expect.stringMatching(/^COMMIT/),
+      settings,
+      read,
+    ]);
+    await db.close();
+  });
+});
+
 describe('queries on a connection use its own pg.Client', () => {
   async function openTwo() {
     const serverless = fixtureServerless();

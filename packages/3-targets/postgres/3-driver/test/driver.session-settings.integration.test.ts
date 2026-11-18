@@ -119,4 +119,57 @@ describe('the session settings on a connection the application supplies', () => 
     },
     timeouts.spinUpPpgDev,
   );
+  /** A pg client whose statements are recorded in `statements`. */
+  function recordingClient(connectionString: string, statements: string[]): pg.Client {
+    const client = new pg.Client({ connectionString });
+    const query = client.query.bind(client);
+    client.query = ((request: string | { readonly text: string }, ...rest: unknown[]) => {
+      statements.push(typeof request === 'string' ? request : request.text);
+      return (query as (...args: unknown[]) => unknown)(request, ...rest);
+    }) as typeof client.query;
+    return client;
+  }
+
+  it(
+    'are set once for two queries that arrive together on one client',
+    async () => {
+      const statements: string[] = [];
+      const client = recordingClient(await devDatabaseUrl(), statements);
+      await client.connect();
+      const driver = createBoundDriverFromBinding(
+        { kind: 'pgClient', client, ownedByDriver: false },
+        undefined,
+        { sessionSettings: SESSION_SETTINGS },
+      );
+      cleanups.push(() => driver.close());
+
+      await Promise.all([settingsOf(driver), settingsOf(driver)]);
+
+      expect(statements.filter((statement) => statement.includes('set_config'))).toHaveLength(1);
+    },
+    timeouts.spinUpPpgDev,
+  );
+
+  it(
+    'fail a client whose settings the server rejects, and end it when the driver owns it',
+    async () => {
+      const statements: string[] = [];
+      const client = recordingClient(await devDatabaseUrl(), statements);
+      const ended = new Promise<void>((resolve) => client.once('end', () => resolve()));
+      const driver = createBoundDriverFromBinding(
+        { kind: 'pgClient', client, ownedByDriver: true },
+        undefined,
+        { sessionSettings: { no_such_setting: 'x' } },
+      );
+      cleanups.push(() => driver.close());
+
+      await expect(queryRows(driver, 'SELECT 1')).rejects.toThrow(/no_such_setting/);
+      await expect(queryRows(driver, 'SELECT 1')).rejects.toMatchObject({
+        code: 'DRIVER.NOT_CONNECTED',
+      });
+      await ended;
+      expect(statements.filter((statement) => statement.includes('set_config'))).toHaveLength(1);
+    },
+    timeouts.spinUpPpgDev,
+  );
 });

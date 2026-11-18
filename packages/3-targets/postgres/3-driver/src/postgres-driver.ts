@@ -566,14 +566,15 @@ interface SharedTransactionState {
 
 class PostgresConnectionImpl extends PostgresQueryable implements SqlConnection {
   #connection: PoolClient | Client;
-  #onRelease: (() => void) | undefined;
+  #onRelease: ((used: boolean) => void) | undefined;
   #onDestroy: ((reason: unknown) => Promise<void> | void) | undefined;
   #txState: SharedTransactionState;
+  #used = false;
 
   constructor(
     connection: PoolClient | Client,
     options: ConnectionOptions,
-    onRelease?: () => void,
+    onRelease?: (used: boolean) => void,
     onDestroy?: (reason: unknown) => Promise<void> | void,
     txState?: SharedTransactionState,
   ) {
@@ -585,6 +586,7 @@ class PostgresConnectionImpl extends PostgresQueryable implements SqlConnection 
   }
 
   override acquireClient(): Promise<PoolClient | Client> {
+    this.#used = true;
     return Promise.resolve(this.#connection);
   }
 
@@ -607,6 +609,7 @@ class PostgresConnectionImpl extends PostgresQueryable implements SqlConnection 
       start?.isolationLevel !== undefined
         ? statements[validatePostgresIsolationLevel(start.isolationLevel)]
         : 'BEGIN';
+    this.#used = true;
     const releaseLock = await acquireClientQueryLock(this.#connection);
     try {
       assertClientUsable(this.#connection);
@@ -636,7 +639,7 @@ class PostgresConnectionImpl extends PostgresQueryable implements SqlConnection 
     const onRelease = this.#onRelease;
     this.#onRelease = undefined;
     this.#onDestroy = undefined;
-    onRelease?.();
+    onRelease?.(this.#used);
   }
 
   async destroy(reason?: unknown): Promise<void> {
@@ -663,7 +666,7 @@ class PostgresConnectionImpl extends PostgresQueryable implements SqlConnection 
     if (onDestroy) {
       await onDestroy(reason);
     } else {
-      onRelease?.();
+      onRelease?.(true);
     }
   }
 }
@@ -821,9 +824,9 @@ class PostgresPoolDriverImpl
 
   async acquireConnection(): Promise<SqlConnection> {
     const client = await this.acquireClient();
-    return new PostgresConnectionImpl(client, this.options, () =>
-      this.#sessionSettings.forget(client),
-    );
+    return new PostgresConnectionImpl(client, this.options, (used) => {
+      if (used) this.#sessionSettings.forget(client);
+    });
   }
 
   async close(): Promise<void> {
@@ -910,8 +913,8 @@ class PostgresDirectDriverImpl
       return new PostgresConnectionImpl(
         client,
         this.options,
-        () => {
-          this.#sessionSettings.forget(client);
+        (used) => {
+          if (used) this.#sessionSettings.forget(client);
           releaseLease();
         },
         // A direct driver has a single underlying socket, so a destroyed
@@ -1001,9 +1004,14 @@ class PostgresDirectDriverImpl
       );
     }
     if (!this.#connected) await this.#connectDirectClient();
-    await ensureSessionSettings(this.#sessionSettings, this.directClient).catch(
-      rethrowClientError(this.directClient),
-    );
+    try {
+      await ensureSessionSettings(this.#sessionSettings, this.directClient);
+    } catch (error) {
+      const normalized = normalizePgClientError(this.directClient, error);
+      markClientAbandoned(this.directClient);
+      if (this.#ownedByDriver) void this.directClient.end().catch(() => undefined);
+      throw normalized;
+    }
     return this.directClient;
   }
 
@@ -1092,7 +1100,7 @@ async function ensureSessionSettings(
   if (!guard.needs(client)) return;
   const releaseLock = await acquireClientQueryLock(client);
   try {
-    await guard.ensure(client);
+    if (guard.needs(client)) await guard.ensure(client);
   } finally {
     releaseLock();
   }
